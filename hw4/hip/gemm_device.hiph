@@ -1,0 +1,1104 @@
+#pragma once
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <hip/hip_bfloat16.h>
+#include <cstdint>
+#include <cstddef>
+#include <type_traits>
+#include "pp_gemm.h"
+
+// ============================================================================
+// RDNA4 (gfx1200 / gfx1201) Wave32 WMMA Vector Types
+// ============================================================================
+#if defined(__gfx1200__) || defined(__gfx1201__)
+#define PPG_HAS_GFX12_WMMA 1
+using ppg_half8_t   = _Float16 __attribute__((ext_vector_type(8)));
+using ppg_short8_t  = short    __attribute__((ext_vector_type(8)));
+using ppg_float8_t  = float    __attribute__((ext_vector_type(8)));
+using ppg_int4_t    = int      __attribute__((ext_vector_type(4)));
+using ppg_int8_t    = int      __attribute__((ext_vector_type(8)));
+#else
+#define PPG_HAS_GFX12_WMMA 0
+#endif
+
+// ============================================================================
+// Block Swizzling (2D L2 Cache Locality Optimization)
+// ============================================================================
+__device__ __forceinline__ void swizzle_block_coords(int &bx, int &by, int grid_x, int grid_y) {
+    constexpr int GROUP_M = 8;
+    int linear_id = by * grid_x + bx;
+    int group_rows = GROUP_M;
+    int group_size = group_rows * grid_x;
+    int group_id = linear_id / group_size;
+    int first_row = group_id * group_rows;
+    int actual_rows = min(group_rows, grid_y - first_row);
+    if (actual_rows <= 0) return;
+
+    int in_group = linear_id % group_size;
+    int new_by = first_row + (in_group % actual_rows);
+    int new_bx = in_group / actual_rows;
+    if (new_bx < grid_x && new_by < grid_y) {
+        bx = new_bx;
+        by = new_by;
+    }
+}
+
+namespace ppg {
+
+using ::swizzle_block_coords;
+
+// ============================================================================
+// Data Type Size & Conversion Helpers
+// ============================================================================
+__device__ __host__ __forceinline__ size_t dtype_size_bytes(pp_dtype_t dt) {
+    switch (dt) {
+        case PP_FP16:
+        case PP_BF16: return 2;
+        case PP_FP32: return 4;
+        case PP_FP64: return 8;
+        default:      return 4;
+    }
+}
+
+__device__ __forceinline__ float load_as_float(const void *base, pp_dtype_t dt, int64_t idx) {
+    switch (dt) {
+        case PP_FP32: return reinterpret_cast<const float *>(base)[idx];
+        case PP_FP16: return __half2float(reinterpret_cast<const __half *>(base)[idx]);
+        case PP_BF16: return static_cast<float>(reinterpret_cast<const hip_bfloat16 *>(base)[idx]);
+        case PP_FP64: return static_cast<float>(reinterpret_cast<const double *>(base)[idx]);
+        default:      return 0.0f;
+    }
+}
+
+__device__ __forceinline__ double load_as_double(const void *base, pp_dtype_t dt, int64_t idx) {
+    switch (dt) {
+        case PP_FP64: return reinterpret_cast<const double *>(base)[idx];
+        case PP_FP32: return static_cast<double>(reinterpret_cast<const float *>(base)[idx]);
+        case PP_FP16: return static_cast<double>(__half2float(reinterpret_cast<const __half *>(base)[idx]));
+        case PP_BF16: return static_cast<double>(static_cast<float>(reinterpret_cast<const hip_bfloat16 *>(base)[idx]));
+        default:      return 0.0;
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ T convert_from_float(float v) {
+    if constexpr (std::is_same_v<T, __half>) {
+        return __float2half_rn(v);
+    } else if constexpr (std::is_same_v<T, hip_bfloat16>) {
+        return hip_bfloat16(v);
+    } else if constexpr (std::is_same_v<T, float>) {
+        return v;
+    } else if constexpr (std::is_same_v<T, double>) {
+        return static_cast<double>(v);
+    } else {
+        return static_cast<T>(v);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ float elem16_to_float(T v) {
+    if constexpr (std::is_same_v<T, __half>) {
+        return __half2float(v);
+    } else if constexpr (std::is_same_v<T, hip_bfloat16>) {
+        return static_cast<float>(v);
+    } else {
+        return static_cast<float>(v);
+    }
+}
+
+template <typename T>
+__device__ __forceinline__ uint32_t pack_two_floats_to_16b(float a, float b) {
+    if constexpr (std::is_same_v<T, __half>) {
+        __half2 h2 = __halves2half2(__float2half_rn(a), __float2half_rn(b));
+        return *reinterpret_cast<const uint32_t *>(&h2);
+    } else {
+        hip_bfloat16 b0(a);
+        hip_bfloat16 b1(b);
+        uint16_t u0 = *reinterpret_cast<const uint16_t *>(&b0);
+        uint16_t u1 = *reinterpret_cast<const uint16_t *>(&b1);
+        return (static_cast<uint32_t>(u1) << 16) | static_cast<uint32_t>(u0);
+    }
+}
+
+// ============================================================================
+// Epilogue Writers
+// ============================================================================
+__device__ __forceinline__ void epilogue_write_f32(
+    void *C, pp_dtype_t dt, int64_t idx, float acc, float alpha, float beta) {
+    float res = alpha * acc;
+    switch (dt) {
+        case PP_FP32: {
+            float *p = reinterpret_cast<float *>(C) + idx;
+            *p = (beta == 0.0f) ? res : fmaf(beta, *p, res);
+            break;
+        }
+        case PP_FP16: {
+            __half *p = reinterpret_cast<__half *>(C) + idx;
+            float out = (beta == 0.0f) ? res : fmaf(beta, __half2float(*p), res);
+            *p = __float2half_rn(out);
+            break;
+        }
+        case PP_BF16: {
+            hip_bfloat16 *p = reinterpret_cast<hip_bfloat16 *>(C) + idx;
+            float out = (beta == 0.0f) ? res : fmaf(beta, static_cast<float>(*p), res);
+            *p = hip_bfloat16(out);
+            break;
+        }
+        case PP_FP64: {
+            double *p = reinterpret_cast<double *>(C) + idx;
+            *p = (beta == 0.0f) ? static_cast<double>(res)
+                                : (static_cast<double>(beta) * (*p) + static_cast<double>(res));
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+__device__ __forceinline__ void epilogue_write_f64(
+    void *C, pp_dtype_t dt, int64_t idx, double acc, double alpha, double beta) {
+    double res = alpha * acc;
+    switch (dt) {
+        case PP_FP64: {
+            double *p = reinterpret_cast<double *>(C) + idx;
+            *p = (beta == 0.0) ? res : (beta * (*p) + res);
+            break;
+        }
+        case PP_FP32: {
+            float *p = reinterpret_cast<float *>(C) + idx;
+            double out = (beta == 0.0) ? res : (beta * static_cast<double>(*p) + res);
+            *p = static_cast<float>(out);
+            break;
+        }
+        case PP_FP16: {
+            __half *p = reinterpret_cast<__half *>(C) + idx;
+            double out = (beta == 0.0) ? res : (beta * static_cast<double>(__half2float(*p)) + res);
+            *p = __float2half_rn(static_cast<float>(out));
+            break;
+        }
+        case PP_BF16: {
+            hip_bfloat16 *p = reinterpret_cast<hip_bfloat16 *>(C) + idx;
+            double out = (beta == 0.0) ? res : (beta * static_cast<double>(static_cast<float>(*p)) + res);
+            *p = hip_bfloat16(static_cast<float>(out));
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+// ============================================================================
+// Vectorized Shared Memory Tile Loaders (128-bit Fast Path + Transposed B)
+// ============================================================================
+template <typename SmemT, int BM, int BK, int LD_SMEM>
+__device__ __forceinline__ void load_tile_A_to_smem(
+    const void *A_batch, pp_dtype_t typeAB, pp_op_t opA,
+    int M, int K, int64_t lda,
+    int block_row, int k_base,
+    SmemT smem_a[BM][LD_SMEM],
+    int tid, int num_threads) {
+
+    constexpr int VEC_ELEMS = 16 / sizeof(SmemT);
+    const bool exact_type =
+        (std::is_same_v<SmemT, __half> && typeAB == PP_FP16) ||
+        (std::is_same_v<SmemT, hip_bfloat16> && typeAB == PP_BF16) ||
+        (std::is_same_v<SmemT, float> && typeAB == PP_FP32) ||
+        (std::is_same_v<SmemT, double> && typeAB == PP_FP64);
+
+    if (exact_type && opA == PP_OP_N && (BK % VEC_ELEMS == 0) &&
+        (((uintptr_t)A_batch & 15) == 0) && ((lda & (VEC_ELEMS - 1)) == 0) &&
+        ((k_base & (VEC_ELEMS - 1)) == 0) && (k_base + BK <= K)) {
+        const SmemT *src_base = reinterpret_cast<const SmemT *>(A_batch);
+        constexpr int VECS_PER_ROW = BK / VEC_ELEMS;
+        constexpr int TOTAL_VECS = BM * VECS_PER_ROW;
+        const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+        for (int v = tid; v < TOTAL_VECS; v += num_threads) {
+            int r = v / VECS_PER_ROW;
+            int c = (v % VECS_PER_ROW) * VEC_ELEMS;
+            int gr = block_row + r;
+            *reinterpret_cast<uint4 *>(&smem_a[r][c]) =
+                (gr < M) ? *reinterpret_cast<const uint4 *>(src_base + (int64_t)gr * lda + (k_base + c))
+                         : zero_vec;
+        }
+        return;
+    }
+
+    SmemT zero_val = convert_from_float<SmemT>(0.0f);
+    for (int idx = tid; idx < BM * BK; idx += num_threads) {
+        int r = idx / BK;
+        int c = idx % BK;
+        int gr = block_row + r;
+        int gk = k_base + c;
+        if (gr < M && gk < K) {
+            int64_t g_idx = (opA == PP_OP_N) ? ((int64_t)gr * lda + gk) : ((int64_t)gk * lda + gr);
+            if constexpr (std::is_same_v<SmemT, double>) {
+                smem_a[r][c] = load_as_double(A_batch, typeAB, g_idx);
+            } else {
+                smem_a[r][c] = convert_from_float<SmemT>(load_as_float(A_batch, typeAB, g_idx));
+            }
+        } else {
+            smem_a[r][c] = zero_val;
+        }
+    }
+}
+
+template <typename SmemT, int BK, int BN, int LD_SMEM>
+__device__ __forceinline__ void load_tile_B_to_smem(
+    const void *B_batch, pp_dtype_t typeAB, pp_op_t opB,
+    int K, int N, int64_t ldb,
+    int k_base, int block_col,
+    SmemT smem_b[BK][LD_SMEM],
+    int tid, int num_threads) {
+
+    constexpr int VEC_ELEMS = 16 / sizeof(SmemT);
+    const bool exact_type =
+        (std::is_same_v<SmemT, __half> && typeAB == PP_FP16) ||
+        (std::is_same_v<SmemT, hip_bfloat16> && typeAB == PP_BF16) ||
+        (std::is_same_v<SmemT, float> && typeAB == PP_FP32) ||
+        (std::is_same_v<SmemT, double> && typeAB == PP_FP64);
+
+    if (exact_type && opB == PP_OP_N && (BN % VEC_ELEMS == 0) &&
+        (((uintptr_t)B_batch & 15) == 0) && ((ldb & (VEC_ELEMS - 1)) == 0) &&
+        ((block_col & (VEC_ELEMS - 1)) == 0) && (block_col + BN <= N)) {
+        const SmemT *src_base = reinterpret_cast<const SmemT *>(B_batch);
+        constexpr int VECS_PER_ROW = BN / VEC_ELEMS;
+        constexpr int TOTAL_VECS = BK * VECS_PER_ROW;
+        const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+        for (int v = tid; v < TOTAL_VECS; v += num_threads) {
+            int r = v / VECS_PER_ROW;
+            int c = (v % VECS_PER_ROW) * VEC_ELEMS;
+            int gk = k_base + r;
+            *reinterpret_cast<uint4 *>(&smem_b[r][c]) =
+                (gk < K) ? *reinterpret_cast<const uint4 *>(src_base + (int64_t)gk * ldb + (block_col + c))
+                         : zero_vec;
+        }
+        return;
+    }
+
+    SmemT zero_val = convert_from_float<SmemT>(0.0f);
+    for (int idx = tid; idx < BK * BN; idx += num_threads) {
+        int r = idx / BN;
+        int c = idx % BN;
+        int gk = k_base + r;
+        int gc = block_col + c;
+        if (gk < K && gc < N) {
+            int64_t g_idx = (opB == PP_OP_N) ? ((int64_t)gk * ldb + gc) : ((int64_t)gc * ldb + gk);
+            if constexpr (std::is_same_v<SmemT, double>) {
+                smem_b[r][c] = load_as_double(B_batch, typeAB, g_idx);
+            } else {
+                smem_b[r][c] = convert_from_float<SmemT>(load_as_float(B_batch, typeAB, g_idx));
+            }
+        } else {
+            smem_b[r][c] = zero_val;
+        }
+    }
+}
+
+template <typename SmemT, int BK, int BN, int LD_SMEM>
+__device__ __forceinline__ void load_tile_B_transposed_to_smem(
+    const void *B_batch, pp_dtype_t typeAB, pp_op_t opB,
+    int K, int N, int64_t ldb,
+    int k_base, int block_col,
+    SmemT smem_b_t[BN][LD_SMEM],
+    int tid, int num_threads) {
+
+    constexpr int VEC_ELEMS = 16 / sizeof(SmemT);
+    const bool exact_type =
+        (std::is_same_v<SmemT, __half> && typeAB == PP_FP16) ||
+        (std::is_same_v<SmemT, hip_bfloat16> && typeAB == PP_BF16) ||
+        (std::is_same_v<SmemT, float> && typeAB == PP_FP32);
+
+    if (exact_type && opB == PP_OP_T && (BK % VEC_ELEMS == 0) &&
+        (((uintptr_t)B_batch & 15) == 0) && ((ldb & (VEC_ELEMS - 1)) == 0) &&
+        ((k_base & (VEC_ELEMS - 1)) == 0) && (k_base + BK <= K)) {
+        const SmemT *src_base = reinterpret_cast<const SmemT *>(B_batch);
+        constexpr int VECS_PER_COL = BK / VEC_ELEMS;
+        constexpr int TOTAL_VECS = BN * VECS_PER_COL;
+        const uint4 zero_vec = make_uint4(0u, 0u, 0u, 0u);
+        for (int v = tid; v < TOTAL_VECS; v += num_threads) {
+            int n = v / VECS_PER_COL;
+            int k = (v % VECS_PER_COL) * VEC_ELEMS;
+            int gn = block_col + n;
+            *reinterpret_cast<uint4 *>(&smem_b_t[n][k]) =
+                (gn < N) ? *reinterpret_cast<const uint4 *>(src_base + (int64_t)gn * ldb + (k_base + k))
+                         : zero_vec;
+        }
+        return;
+    }
+
+    if (exact_type && opB == PP_OP_N && (BN % VEC_ELEMS == 0) &&
+        (((uintptr_t)B_batch & 15) == 0) && ((ldb & (VEC_ELEMS - 1)) == 0) &&
+        ((block_col & (VEC_ELEMS - 1)) == 0) && (block_col + BN <= N)) {
+        const SmemT *src_base = reinterpret_cast<const SmemT *>(B_batch);
+        constexpr int VECS_PER_K = BN / VEC_ELEMS;
+        constexpr int TOTAL_VECS = BK * VECS_PER_K;
+        for (int v = tid; v < TOTAL_VECS; v += num_threads) {
+            int k = v / VECS_PER_K;
+            int n_base = (v % VECS_PER_K) * VEC_ELEMS;
+            int gk = k_base + k;
+            uint4 vec = (gk < K)
+                ? *reinterpret_cast<const uint4 *>(src_base + (int64_t)gk * ldb + (block_col + n_base))
+                : make_uint4(0u, 0u, 0u, 0u);
+            const SmemT *elems = reinterpret_cast<const SmemT *>(&vec);
+            #pragma unroll
+            for (int i = 0; i < VEC_ELEMS; ++i) {
+                smem_b_t[n_base + i][k] = elems[i];
+            }
+        }
+        return;
+    }
+
+    SmemT zero_val = convert_from_float<SmemT>(0.0f);
+    for (int idx = tid; idx < BK * BN; idx += num_threads) {
+        int k = idx / BN;
+        int n = idx % BN;
+        int gk = k_base + k;
+        int gn = block_col + n;
+        if (gk < K && gn < N) {
+            int64_t g_idx = (opB == PP_OP_N) ? ((int64_t)gk * ldb + gn) : ((int64_t)gn * ldb + gk);
+            smem_b_t[n][k] = convert_from_float<SmemT>(load_as_float(B_batch, typeAB, g_idx));
+        } else {
+            smem_b_t[n][k] = zero_val;
+        }
+    }
+}
+
+// ============================================================================
+// Hardware WMMA Tile Operations (RDNA4 gfx1200/gfx1201 16x16x16 Wave32)
+// ============================================================================
+template <typename WmmaT, int WMMA_K = 16, typename AccT = float>
+struct WmmaTileOps {
+    using SmemT = WmmaT;
+
+#if PPG_HAS_GFX12_WMMA
+    using FragAcc = typename std::conditional<
+        std::is_same_v<AccT, int32_t>, ppg_int8_t,
+        typename std::conditional<std::is_same_v<AccT, __half>, ppg_half8_t, ppg_float8_t>::type
+    >::type;
+
+    static __device__ __forceinline__ void zero_acc(FragAcc &acc) {
+        acc = FragAcc{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+
+    template <int WM_TILES, int WN_TILES, int LD_A, int LD_B_T>
+    static __device__ __forceinline__ void mma_warp_tile_k_step(
+        FragAcc acc[WM_TILES][WN_TILES],
+        const SmemT *sa_warp,
+        const SmemT *sb_warp_t,
+        int k_offset) {
+        const int lane_id = threadIdx.x & 31;
+        const int half_warp = lane_id >> 4;
+        const int lane_16 = lane_id & 15;
+        const int k_sub = k_offset + half_warp * 8;
+
+        if constexpr (std::is_same_v<WmmaT, __half>) {
+            ppg_half8_t frag_a[WM_TILES];
+            #pragma unroll
+            for (int wm = 0; wm < WM_TILES; ++wm) {
+                const SmemT *pa = sa_warp + (wm * 16 + lane_16) * LD_A + k_sub;
+                uint4 v = *reinterpret_cast<const uint4 *>(pa);
+                frag_a[wm] = *reinterpret_cast<const ppg_half8_t *>(&v);
+            }
+
+            ppg_half8_t frag_b[WN_TILES];
+            #pragma unroll
+            for (int wn = 0; wn < WN_TILES; ++wn) {
+                const SmemT *pb = sb_warp_t + (wn * 16 + lane_16) * LD_B_T + k_sub;
+                uint4 v = *reinterpret_cast<const uint4 *>(pb);
+                frag_b[wn] = *reinterpret_cast<const ppg_half8_t *>(&v);
+            }
+
+            #pragma unroll
+            for (int wm = 0; wm < WM_TILES; ++wm) {
+                #pragma unroll
+                for (int wn = 0; wn < WN_TILES; ++wn) {
+                    if constexpr (std::is_same_v<AccT, __half>) {
+                        acc[wm][wn] = __builtin_amdgcn_wmma_f16_16x16x16_f16_w32_gfx12(
+                            frag_a[wm], frag_b[wn], acc[wm][wn]);
+                    } else {
+                        acc[wm][wn] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                            frag_a[wm], frag_b[wn], acc[wm][wn]);
+                    }
+                }
+            }
+        } else if constexpr (std::is_same_v<WmmaT, hip_bfloat16>) {
+            ppg_short8_t frag_a[WM_TILES];
+            #pragma unroll
+            for (int wm = 0; wm < WM_TILES; ++wm) {
+                const SmemT *pa = sa_warp + (wm * 16 + lane_16) * LD_A + k_sub;
+                uint4 v = *reinterpret_cast<const uint4 *>(pa);
+                frag_a[wm] = *reinterpret_cast<const ppg_short8_t *>(&v);
+            }
+
+            ppg_short8_t frag_b[WN_TILES];
+            #pragma unroll
+            for (int wn = 0; wn < WN_TILES; ++wn) {
+                const SmemT *pb = sb_warp_t + (wn * 16 + lane_16) * LD_B_T + k_sub;
+                uint4 v = *reinterpret_cast<const uint4 *>(pb);
+                frag_b[wn] = *reinterpret_cast<const ppg_short8_t *>(&v);
+            }
+
+            #pragma unroll
+            for (int wm = 0; wm < WM_TILES; ++wm) {
+                #pragma unroll
+                for (int wn = 0; wn < WN_TILES; ++wn) {
+                    acc[wm][wn] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+                        frag_a[wm], frag_b[wn], acc[wm][wn]);
+                }
+            }
+        } else if constexpr (std::is_same_v<WmmaT, int8_t>) {
+            ppg_int4_t frag_a[WM_TILES];
+            #pragma unroll
+            for (int wm = 0; wm < WM_TILES; ++wm) {
+                const int8_t *pa = sa_warp + (wm * 16 + lane_16) * LD_A + k_offset;
+                uint4 v = *reinterpret_cast<const uint4 *>(pa);
+                frag_a[wm] = *reinterpret_cast<const ppg_int4_t *>(&v);
+            }
+
+            ppg_int4_t frag_b[WN_TILES];
+            #pragma unroll
+            for (int wn = 0; wn < WN_TILES; ++wn) {
+                const int8_t *pb = sb_warp_t + (wn * 16 + lane_16) * LD_B_T + k_offset;
+                uint4 v = *reinterpret_cast<const uint4 *>(pb);
+                frag_b[wn] = *reinterpret_cast<const ppg_int4_t *>(&v);
+            }
+
+            #pragma unroll
+            for (int wm = 0; wm < WM_TILES; ++wm) {
+                #pragma unroll
+                for (int wn = 0; wn < WN_TILES; ++wn) {
+                    acc[wm][wn] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, frag_a[wm], true, frag_b[wn], acc[wm][wn], false);
+                }
+            }
+        }
+    }
+
+    static __device__ __forceinline__ void store_acc_to_smem(
+        AccT *smem_c_tile, int ld_c, const FragAcc &acc) {
+        const int lane_id = threadIdx.x & 31;
+        const int row_base = (lane_id & 16) >> 1;
+        const int col = lane_id & 15;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if constexpr (std::is_same_v<AccT, __half>) {
+                _Float16 val = acc[e];
+                smem_c_tile[(row_base + e) * ld_c + col] = *reinterpret_cast<const __half *>(&val);
+            } else {
+                smem_c_tile[(row_base + e) * ld_c + col] = acc[e];
+            }
+        }
+    }
+
+#else
+    struct FragAcc {
+        AccT v[8];
+    };
+
+    static __device__ __forceinline__ void zero_acc(FragAcc &acc) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc.v[i] = static_cast<AccT>(0);
+    }
+
+    template <int WM_TILES, int WN_TILES, int LD_A, int LD_B_T>
+    static __device__ __forceinline__ void mma_warp_tile_k_step(
+        FragAcc acc[WM_TILES][WN_TILES],
+        const SmemT *sa_warp,
+        const SmemT *sb_warp_t,
+        int k_offset) {
+        const int lane_id = threadIdx.x & 31;
+        const int row_base = (lane_id & 16) >> 1;
+        const int col = lane_id & 15;
+        #pragma unroll
+        for (int wm = 0; wm < WM_TILES; ++wm) {
+            #pragma unroll
+            for (int wn = 0; wn < WN_TILES; ++wn) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    float sum = 0.0f;
+                    int r = wm * 16 + row_base + e;
+                    int c = wn * 16 + col;
+                    #pragma unroll
+                    for (int k = 0; k < WMMA_K; ++k) {
+                        float va = elem16_to_float(sa_warp[r * LD_A + k_offset + k]);
+                        float vb = elem16_to_float(sb_warp_t[c * LD_B_T + k_offset + k]);
+                        sum = fmaf(va, vb, sum);
+                    }
+                    if constexpr (std::is_same_v<AccT, __half>) {
+                        acc[wm][wn].v[e] = __float2half_rn(__half2float(acc[wm][wn].v[e]) + sum);
+                    } else if constexpr (std::is_same_v<AccT, int32_t>) {
+                        acc[wm][wn].v[e] += static_cast<int32_t>(sum);
+                    } else {
+                        acc[wm][wn].v[e] += sum;
+                    }
+                }
+            }
+        }
+    }
+
+    static __device__ __forceinline__ void store_acc_to_smem(
+        AccT *smem_c_tile, int ld_c, const FragAcc &acc) {
+        const int lane_id = threadIdx.x & 31;
+        const int row_base = (lane_id & 16) >> 1;
+        const int col = lane_id & 15;
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            smem_c_tile[(row_base + e) * ld_c + col] = acc.v[e];
+        }
+    }
+#endif
+};
+
+// ============================================================================
+// Register-Tiled FMA Micro-Kernels (FP32 / FP64 Fallback)
+// ============================================================================
+template <int BK, int TM, int TN, int LD_A, int LD_B>
+__device__ __forceinline__ void mma_reg_tile_f32_vec4(
+    float reg_c[TM][TN],
+    const float smem_a[BK][LD_A],
+    const float smem_b[BK][LD_B],
+    int row_off, int col_off) {
+    #pragma unroll
+    for (int k = 0; k < BK; ++k) {
+        float a_reg[TM];
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
+            a_reg[i] = smem_a[k][row_off + i];
+        }
+        float b_reg[TN];
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            b_reg[j] = smem_b[k][col_off + j];
+        }
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                reg_c[i][j] = fmaf(a_reg[i], b_reg[j], reg_c[i][j]);
+            }
+        }
+    }
+}
+
+template <typename T, int BK, int TM, int TN, int LD_A, int LD_B>
+__device__ __forceinline__ void mma_reg_tile(
+    T reg_c[TM][TN],
+    const T smem_a[][LD_A],
+    const T smem_b[][LD_B],
+    int row_off, int col_off) {
+    #pragma unroll
+    for (int k = 0; k < BK; ++k) {
+        T a_reg[TM];
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
+            a_reg[i] = smem_a[row_off + i][k];
+        }
+        T b_reg[TN];
+        #pragma unroll
+        for (int j = 0; j < TN; ++j) {
+            b_reg[j] = smem_b[k][col_off + j];
+        }
+        #pragma unroll
+        for (int i = 0; i < TM; ++i) {
+            #pragma unroll
+            for (int j = 0; j < TN; ++j) {
+                reg_c[i][j] += a_reg[i] * b_reg[j];
+            }
+        }
+    }
+}
+// ============================================================================
+// 5. Fused FlashAttention 16-bit Building Blocks (RDNA4 gfx1201 WMMA + Fallback)
+// ============================================================================
+__device__ __forceinline__ void split_f32_to_tf32_pair(float v, uint32_t &hi_u, uint32_t &lo_u) {
+    uint32_t u = __float_as_uint(v);
+    hi_u = u & 0xFFFFE000u;
+    if ((u & 0x7F800000u) == 0x7F800000u) {
+        lo_u = 0u;
+        return;
+    }
+    float lo_f = v - __uint_as_float(hi_u);
+    lo_u = __float_as_uint(lo_f) & 0xFFFFE000u;
+}
+
+__device__ __forceinline__ int swizzle_16b_col(int row, int col) {
+    return (((col >> 3) ^ (row & 7)) << 3) + (col & 7);
+}
+
+template <typename Elem16T, int TILE_ROWS, int D_PAD>
+__device__ __forceinline__ void load_attn_swizzled_16b(
+    const void * __restrict__ src, pp_dtype_t dtype,
+    int valid_rows, int valid_cols, int64_t ld,
+    Elem16T smem[TILE_ROWS][D_PAD],
+    int tid, int num_threads) {
+
+    const bool exact_type =
+        (std::is_same_v<Elem16T, __half> && dtype == PP_FP16) ||
+        (std::is_same_v<Elem16T, hip_bfloat16> && dtype == PP_BF16);
+
+    if (exact_type && (valid_rows == TILE_ROWS) && (valid_cols == D_PAD) &&
+        (((uintptr_t)src & 15) == 0) && ((ld & 7) == 0)) {
+        const Elem16T *src_16 = static_cast<const Elem16T *>(src);
+        constexpr int VEC_COLS = D_PAD >> 3;
+        constexpr int TOTAL_VEC = TILE_ROWS * VEC_COLS;
+        for (int idx = tid; idx < TOTAL_VEC; idx += num_threads) {
+            int r = idx / VEC_COLS;
+            int chunk = idx % VEC_COLS;
+            int phys_col = (chunk ^ (r & 7)) << 3;
+            *reinterpret_cast<uint4 *>(&smem[r][phys_col]) =
+                *reinterpret_cast<const uint4 *>(src_16 + (int64_t)r * ld + (chunk << 3));
+        }
+        return;
+    }
+
+    constexpr int TOTAL_ELEMS = TILE_ROWS * D_PAD;
+    Elem16T zero_val = convert_from_float<Elem16T>(0.0f);
+    for (int idx = tid; idx < TOTAL_ELEMS; idx += num_threads) {
+        int r = idx / D_PAD;
+        int c = idx % D_PAD;
+        Elem16T val = zero_val;
+        if (r < valid_rows && c < valid_cols) {
+            val = convert_from_float<Elem16T>(load_as_float(src, dtype, (int64_t)r * ld + c));
+        }
+        smem[r][swizzle_16b_col(r, c)] = val;
+    }
+}
+
+// 專供 V[64][D_PAD] 載入並轉置為 [D_PAD][64]（含 +8 padding），使 WMMA 讀取 V 可使用單條 uint4
+template <typename Elem16T, int BC_ROWS, int D_PAD, int LD_VT>
+__device__ __forceinline__ void load_attn_v_transposed_16b(
+    const void * __restrict__ src, pp_dtype_t dtype,
+    int valid_rows, int valid_cols, int64_t ld,
+    Elem16T smem_vt[D_PAD][LD_VT],
+    int tid, int num_threads) {
+
+    const bool exact_type =
+        (std::is_same_v<Elem16T, __half> && dtype == PP_FP16) ||
+        (std::is_same_v<Elem16T, hip_bfloat16> && dtype == PP_BF16);
+
+    if (exact_type && (valid_cols == D_PAD) &&
+        (((uintptr_t)src & 15) == 0) && ((ld & 7) == 0)) {
+        const Elem16T *src_16 = static_cast<const Elem16T *>(src);
+        constexpr int VEC_COLS = D_PAD >> 3;
+        constexpr int TOTAL_VEC = BC_ROWS * VEC_COLS;
+        for (int idx = tid; idx < TOTAL_VEC; idx += num_threads) {
+            int k = idx / VEC_COLS;
+            int d_base = (idx % VEC_COLS) << 3;
+            uint4 vec = (k < valid_rows)
+                ? *reinterpret_cast<const uint4 *>(src_16 + (int64_t)k * ld + d_base)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const Elem16T *elems = reinterpret_cast<const Elem16T *>(&vec);
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                smem_vt[d_base + i][k] = elems[i];
+            }
+        }
+        return;
+    }
+
+    Elem16T zero_val = convert_from_float<Elem16T>(0.0f);
+    for (int idx = tid; idx < BC_ROWS * D_PAD; idx += num_threads) {
+        int k = idx / D_PAD;
+        int d = idx % D_PAD;
+        smem_vt[d][k] = (k < valid_rows && d < valid_cols)
+            ? convert_from_float<Elem16T>(load_as_float(src, dtype, (int64_t)k * ld + d))
+            : zero_val;
+    }
+}
+
+template <typename Elem16T, int D_PAD>
+struct PtxFusedAttnOps {
+    static constexpr int D_STEPS = D_PAD / 16; // 4 (D=64) or 8 (D=128)
+    static constexpr int D_TILES = D_PAD / 8;  // 8 (D=64) or 16 (D=128)
+    static constexpr int LD_VT   = 64 + 8;     // 72 halfs (16B aligned, bank-conflict-free)
+
+#if PPG_HAS_GFX12_WMMA
+    using Frag16 = typename std::conditional<
+        std::is_same_v<Elem16T, __half>, ppg_half8_t, ppg_short8_t
+    >::type;
+
+    static __device__ __forceinline__ ppg_float8_t run_wmma_16x16x16(
+        Frag16 a, Frag16 b, ppg_float8_t c) {
+        if constexpr (std::is_same_v<Elem16T, __half>) {
+            return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+        } else {
+            return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(a, b, c);
+        }
+    }
+
+    // S = Q[16, D] * K[64, D]^T -> acc_s[8][4]
+    // 透過 Wave32 WMMA 計算 4 個 16x16 Tile，再映射回與 SIMT 完全相容的 acc_s[8][4] 佈局
+    static __device__ __forceinline__ void gemm_nt_16x64_reg(
+        float acc_s[8][4],
+        const Elem16T smem_q[][D_PAD], int q_row_base,
+        const Elem16T smem_k[][D_PAD],
+        int lane_id) {
+
+        ppg_float8_t c_tile[4];
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            c_tile[t] = ppg_float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+
+        const int half_warp = lane_id >> 4; // 0: d=0..7, 1: d=8..15
+        const int lane_16 = lane_id & 15;
+        const int qr = q_row_base + lane_16;
+
+        #pragma unroll
+        for (int ds = 0; ds < D_STEPS; ++ds) {
+            const int d_col = ds * 16 + half_warp * 8;
+            uint4 vq = *reinterpret_cast<const uint4 *>(&smem_q[qr][swizzle_16b_col(qr, d_col)]);
+            Frag16 frag_q = *reinterpret_cast<const Frag16 *>(&vq);
+
+            #pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const int kr = t * 16 + lane_16;
+                uint4 vk = *reinterpret_cast<const uint4 *>(&smem_k[kr][swizzle_16b_col(kr, d_col)]);
+                Frag16 frag_k = *reinterpret_cast<const Frag16 *>(&vk);
+                c_tile[t] = run_wmma_16x16x16(frag_q, frag_k, c_tile[t]);
+            }
+        }
+
+        // 將 gfx12 WMMA 輸出佈局 (row = ((lane_id&16)>>1) + e, col = lane_id&15)
+        // 重新整理為 Online Softmax 所需的 acc_s[8][4] (row = {group_id, group_id+8}, col = n*8 + tid_in_group*2 + {0,1})
+        const int group_id = lane_id >> 2;
+        const int tid_in_group = lane_id & 3;
+        const int target_e = group_id & 7;
+        const int src_half_base = (group_id >> 3) << 4; // 0 (rows 0..7) or 16 (rows 8..15)
+        const int src_lane0 = src_half_base + (tid_in_group * 2);
+        const int src_lane1 = src_lane0 + 1;
+
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            float e_val = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (e == target_e) e_val = c_tile[t][e];
+            }
+            // 同一個 tid_in_group 負責的兩個相鄰 key（col 0 與 col 1）分別在 src_lane0 與 src_lane1 的上半/下半 Wave
+            float v_r0_c0 = __shfl(e_val, (tid_in_group * 2) + 0, 32);
+            float v_r0_c1 = __shfl(e_val, (tid_in_group * 2) + 1, 32);
+            float v_r1_c0 = __shfl(e_val, 16 + (tid_in_group * 2) + 0, 32);
+            float v_r1_c1 = __shfl(e_val, 16 + (tid_in_group * 2) + 1, 32);
+
+            // t 對應 16 個 key，拆成 n = 2*t (key 0..7) 與 n = 2*t + 1 (key 8..15)
+            acc_s[t * 2 + 0][0] = v_r0_c0;
+            acc_s[t * 2 + 0][1] = v_r0_c1;
+            acc_s[t * 2 + 0][2] = v_r1_c0;
+            acc_s[t * 2 + 0][3] = v_r1_c1;
+
+            acc_s[t * 2 + 1][0] = __shfl(e_val, 8 + (tid_in_group * 2) + 0, 32);
+            acc_s[t * 2 + 1][1] = __shfl(e_val, 8 + (tid_in_group * 2) + 1, 32);
+            acc_s[t * 2 + 1][2] = __shfl(e_val, 24 + (tid_in_group * 2) + 0, 32);
+            acc_s[t * 2 + 1][3] = __shfl(e_val, 24 + (tid_in_group * 2) + 1, 32);
+        }
+    }
+
+    // O += P[16, 64] * V[64, D] -> acc_o[D_TILES][4]
+    // smem_vt 為轉置後的 [D_PAD][LD_VT]，直接以 uint4 餵入 WMMA
+    static __device__ __forceinline__ void gemm_nn_16xD_wmma(
+        float acc_o[D_TILES][4],
+        const uint32_t frag_p[4][4],
+        const Elem16T smem_vt[D_PAD][LD_VT],
+        int lane_id) {
+
+        const int half_warp = lane_id >> 4; // 0: k=0..7, 1: k=8..15
+        const int lane_16 = lane_id & 15;   // row 0..15 for P, d 0..15 for V^T
+        const int group_id = lane_id >> 2;
+        const int tid_in_group = lane_id & 3;
+
+        ppg_float8_t o_tile[D_STEPS];
+        #pragma unroll
+        for (int ds = 0; ds < D_STEPS; ++ds) {
+            o_tile[ds] = ppg_float8_t{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        }
+
+        // 每個 lane_16 需要 P 的列 row = lane_16，以及 k = half_warp*8 + (0..7)
+        // 在 frag_p[ks] 中，row = lane_16 位於 group = (lane_16 & 7)，且 row >= 8 時在 frag_p[ks][1] / [3]
+        const int src_group_base = (lane_16 & 7) << 2;
+        const bool is_hi_row = (lane_16 >= 8);
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            uint32_t w0, w1, w2, w3;
+            if (half_warp == 0) {
+                // k = 0..7 存放在 frag_p[ks][0] (row 0..7) 與 frag_p[ks][1] (row 8..15)
+                uint32_t src_val = is_hi_row ? frag_p[ks][1] : frag_p[ks][0];
+                w0 = __shfl(src_val, src_group_base + 0, 32);
+                w1 = __shfl(src_val, src_group_base + 1, 32);
+                w2 = __shfl(src_val, src_group_base + 2, 32);
+                w3 = __shfl(src_val, src_group_base + 3, 32);
+            } else {
+                // k = 8..15 存放在 frag_p[ks][2] (row 0..7) 與 frag_p[ks][3] (row 8..15)
+                uint32_t src_val = is_hi_row ? frag_p[ks][3] : frag_p[ks][2];
+                w0 = __shfl(src_val, src_group_base + 0, 32);
+                w1 = __shfl(src_val, src_group_base + 1, 32);
+                w2 = __shfl(src_val, src_group_base + 2, 32);
+                w3 = __shfl(src_val, src_group_base + 3, 32);
+            }
+            uint4 p_vec = make_uint4(w0, w1, w2, w3);
+            Frag16 frag_p_wmma = *reinterpret_cast<const Frag16 *>(&p_vec);
+
+            const int k_sub = ks * 16 + half_warp * 8;
+            #pragma unroll
+            for (int ds = 0; ds < D_STEPS; ++ds) {
+                const int d_row = ds * 16 + lane_16;
+                uint4 vv = *reinterpret_cast<const uint4 *>(&smem_vt[d_row][k_sub]);
+                Frag16 frag_v = *reinterpret_cast<const Frag16 *>(&vv);
+                o_tile[ds] = run_wmma_16x16x16(frag_p_wmma, frag_v, o_tile[ds]);
+            }
+        }
+
+        // 將 o_tile[ds] 累加回 acc_o[D_TILES][4]
+        const int target_e = group_id & 7;
+        #pragma unroll
+        for (int ds = 0; ds < D_STEPS; ++ds) {
+            float e_val = 0.0f;
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                if (e == target_e) e_val = o_tile[ds][e];
+            }
+            acc_o[ds * 2 + 0][0] += __shfl(e_val, (tid_in_group * 2) + 0, 32);
+            acc_o[ds * 2 + 0][1] += __shfl(e_val, (tid_in_group * 2) + 1, 32);
+            acc_o[ds * 2 + 0][2] += __shfl(e_val, 16 + (tid_in_group * 2) + 0, 32);
+            acc_o[ds * 2 + 0][3] += __shfl(e_val, 16 + (tid_in_group * 2) + 1, 32);
+
+            acc_o[ds * 2 + 1][0] += __shfl(e_val, 8 + (tid_in_group * 2) + 0, 32);
+            acc_o[ds * 2 + 1][1] += __shfl(e_val, 8 + (tid_in_group * 2) + 1, 32);
+            acc_o[ds * 2 + 1][2] += __shfl(e_val, 24 + (tid_in_group * 2) + 0, 32);
+            acc_o[ds * 2 + 1][3] += __shfl(e_val, 24 + (tid_in_group * 2) + 1, 32);
+        }
+    }
+
+#else
+    // Fallback SIMT Implementation (Non-gfx12 architectures)
+    static __device__ __forceinline__ void gemm_nt_16x64_reg(
+        float acc_s[8][4],
+        const Elem16T smem_q[][D_PAD], int q_row_base,
+        const Elem16T smem_k[][D_PAD],
+        int lane_id) {
+
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            acc_s[n][0] = acc_s[n][1] = acc_s[n][2] = acc_s[n][3] = 0.0f;
+        }
+
+        const int group_id = lane_id >> 2;
+        const int tid_in_group = lane_id & 3;
+        const int qr0 = q_row_base + group_id;
+        const int qr1 = qr0 + 8;
+
+        for (int d = 0; d < D_PAD; ++d) {
+            float q0 = elem16_to_float(smem_q[qr0][swizzle_16b_col(qr0, d)]);
+            float q1 = elem16_to_float(smem_q[qr1][swizzle_16b_col(qr1, d)]);
+
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int kr0 = n * 8 + tid_in_group * 2;
+                const int kr1 = kr0 + 1;
+                float k0 = elem16_to_float(smem_k[kr0][swizzle_16b_col(kr0, d)]);
+                float k1 = elem16_to_float(smem_k[kr1][swizzle_16b_col(kr1, d)]);
+
+                acc_s[n][0] = fmaf(q0, k0, acc_s[n][0]);
+                acc_s[n][1] = fmaf(q0, k1, acc_s[n][1]);
+                acc_s[n][2] = fmaf(q1, k0, acc_s[n][2]);
+                acc_s[n][3] = fmaf(q1, k1, acc_s[n][3]);
+            }
+        }
+    }
+
+    static __device__ __forceinline__ void gemm_nn_16xD_reg(
+        float acc_o[D_TILES][4],
+        const uint32_t frag_p[4][4],
+        const Elem16T smem_v[][D_PAD],
+        int lane_id) {
+
+        const int tid_in_group = lane_id & 3;
+        const int group_base = lane_id & ~3;
+
+        #pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                uint32_t p_r0_pack = __shfl(frag_p[ks][0], group_base + sub, 32);
+                uint32_t p_r1_pack = __shfl(frag_p[ks][1], group_base + sub, 32);
+                uint32_t p_r0_hi_pack = __shfl(frag_p[ks][2], group_base + sub, 32);
+                uint32_t p_r1_hi_pack = __shfl(frag_p[ks][3], group_base + sub, 32);
+
+                const Elem16T *p_r0_lo = reinterpret_cast<const Elem16T *>(&p_r0_pack);
+                const Elem16T *p_r1_lo = reinterpret_cast<const Elem16T *>(&p_r1_pack);
+                const Elem16T *p_r0_hi = reinterpret_cast<const Elem16T *>(&p_r0_hi_pack);
+                const Elem16T *p_r1_hi = reinterpret_cast<const Elem16T *>(&p_r1_hi_pack);
+
+                float pr0[4] = {
+                    elem16_to_float(p_r0_lo[0]), elem16_to_float(p_r0_lo[1]),
+                    elem16_to_float(p_r0_hi[0]), elem16_to_float(p_r0_hi[1])
+                };
+                float pr1[4] = {
+                    elem16_to_float(p_r1_lo[0]), elem16_to_float(p_r1_lo[1]),
+                    elem16_to_float(p_r1_hi[0]), elem16_to_float(p_r1_hi[1])
+                };
+
+                int vr_base_lo = ks * 16 + sub * 2;
+                int vr_base_hi = vr_base_lo + 8;
+
+                #pragma unroll
+                for (int dt = 0; dt < D_TILES; ++dt) {
+                    const int vc0 = dt * 8 + tid_in_group * 2;
+                    const int vc1 = vc0 + 1;
+
+                    float v00 = elem16_to_float(smem_v[vr_base_lo + 0][swizzle_16b_col(vr_base_lo + 0, vc0)]);
+                    float v01 = elem16_to_float(smem_v[vr_base_lo + 0][swizzle_16b_col(vr_base_lo + 0, vc1)]);
+                    float v10 = elem16_to_float(smem_v[vr_base_lo + 1][swizzle_16b_col(vr_base_lo + 1, vc0)]);
+                    float v11 = elem16_to_float(smem_v[vr_base_lo + 1][swizzle_16b_col(vr_base_lo + 1, vc1)]);
+                    float v20 = elem16_to_float(smem_v[vr_base_hi + 0][swizzle_16b_col(vr_base_hi + 0, vc0)]);
+                    float v21 = elem16_to_float(smem_v[vr_base_hi + 0][swizzle_16b_col(vr_base_hi + 0, vc1)]);
+                    float v30 = elem16_to_float(smem_v[vr_base_hi + 1][swizzle_16b_col(vr_base_hi + 1, vc0)]);
+                    float v31 = elem16_to_float(smem_v[vr_base_hi + 1][swizzle_16b_col(vr_base_hi + 1, vc1)]);
+
+                    acc_o[dt][0] = fmaf(pr0[0], v00, fmaf(pr0[1], v10, fmaf(pr0[2], v20, fmaf(pr0[3], v30, acc_o[dt][0]))));
+                    acc_o[dt][1] = fmaf(pr0[0], v01, fmaf(pr0[1], v11, fmaf(pr0[2], v21, fmaf(pr0[3], v31, acc_o[dt][1]))));
+                    acc_o[dt][2] = fmaf(pr1[0], v00, fmaf(pr1[1], v10, fmaf(pr1[2], v20, fmaf(pr1[3], v30, acc_o[dt][2]))));
+                    acc_o[dt][3] = fmaf(pr1[0], v01, fmaf(pr1[1], v11, fmaf(pr1[2], v21, fmaf(pr1[3], v31, acc_o[dt][3]))));
+                }
+            }
+        }
+    }
+#endif
+};
+
+// ============================================================================
+// 6. Fused FlashAttention TF32 Residual Building Blocks (Wave32 Compatible)
+// ============================================================================
+__device__ __forceinline__ int swizzle_f32_col(int row, int col) {
+    return (((col >> 2) ^ (row & 7)) << 2) + (col & 3);
+}
+
+template <int TILE_ROWS, int D_PAD>
+__device__ __forceinline__ void load_attn_swizzled_f32(
+    const void * __restrict__ src, pp_dtype_t dtype,
+    int valid_rows, int valid_cols, int64_t ld,
+    float smem[TILE_ROWS][D_PAD],
+    int tid, int num_threads) {
+
+    if (dtype == PP_FP32 && (valid_rows == TILE_ROWS) && (valid_cols == D_PAD) &&
+        (((uintptr_t)src & 15) == 0) && ((ld & 3) == 0)) {
+        const float *src_f32 = static_cast<const float *>(src);
+        constexpr int VEC_COLS = D_PAD >> 2;
+        constexpr int TOTAL_VEC = TILE_ROWS * VEC_COLS;
+        for (int idx = tid; idx < TOTAL_VEC; idx += num_threads) {
+            int r = idx / VEC_COLS;
+            int chunk = idx % VEC_COLS;
+            int phys_col = (chunk ^ (r & 7)) << 2;
+            *reinterpret_cast<float4 *>(&smem[r][phys_col]) =
+                *reinterpret_cast<const float4 *>(src_f32 + (int64_t)r * ld + (chunk << 2));
+        }
+        return;
+    }
+
+    constexpr int TOTAL_ELEMS = TILE_ROWS * D_PAD;
+    for (int idx = tid; idx < TOTAL_ELEMS; idx += num_threads) {
+        int r = idx / D_PAD;
+        int c = idx % D_PAD;
+        float val = 0.0f;
+        if (r < valid_rows && c < valid_cols) {
+            val = load_as_float(src, dtype, (int64_t)r * ld + c);
+        }
+        int chunk = c >> 2;
+        int phys_col = ((chunk ^ (r & 7)) << 2) + (c & 3);
+        smem[r][phys_col] = val;
+    }
+}
+
+template <int D_PAD>
+struct PtxTf32ResidualAttnOps {
+    static constexpr int D_STEPS = D_PAD / 8;
+    static constexpr int D_TILES = D_PAD / 8;
+
+    static __device__ __forceinline__ float tf32_pair_dot(float a, float b) {
+        uint32_t a_hi_u, a_lo_u, b_hi_u, b_lo_u;
+        split_f32_to_tf32_pair(a, a_hi_u, a_lo_u);
+        split_f32_to_tf32_pair(b, b_hi_u, b_lo_u);
+        float a_hi = __uint_as_float(a_hi_u);
+        float a_lo = __uint_as_float(a_lo_u);
+        float b_hi = __uint_as_float(b_hi_u);
+        float b_lo = __uint_as_float(b_lo_u);
+        return fmaf(a_hi, b_hi, fmaf(a_hi, b_lo, a_lo * b_hi));
+    }
+
+    static __device__ __forceinline__ void gemm_nt_16x64_reg(
+        float acc_s[8][4],
+        const float smem_q[][D_PAD], int q_row_base,
+        const float smem_k[][D_PAD],
+        int lane_id) {
+
+        #pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            acc_s[n][0] = acc_s[n][1] = acc_s[n][2] = acc_s[n][3] = 0.0f;
+        }
+
+        const int group_id = lane_id >> 2;
+        const int tid_in_group = lane_id & 3;
+        const int qr0 = q_row_base + group_id;
+        const int qr1 = qr0 + 8;
+
+        for (int d = 0; d < D_PAD; ++d) {
+            float q0 = smem_q[qr0][swizzle_f32_col(qr0, d)];
+            float q1 = smem_q[qr1][swizzle_f32_col(qr1, d)];
+
+            #pragma unroll
+            for (int n = 0; n < 8; ++n) {
+                const int kr0 = n * 8 + tid_in_group * 2;
+                const int kr1 = kr0 + 1;
+                float k0 = smem_k[kr0][swizzle_f32_col(kr0, d)];
+                float k1 = smem_k[kr1][swizzle_f32_col(kr1, d)];
+
+                acc_s[n][0] += tf32_pair_dot(q0, k0);
+                acc_s[n][1] += tf32_pair_dot(q0, k1);
+                acc_s[n][2] += tf32_pair_dot(q1, k0);
+                acc_s[n][3] += tf32_pair_dot(q1, k1);
+            }
+        }
+    }
+
+    static __device__ __forceinline__ void gemm_nn_16xD_reg(
+        float acc_o[D_TILES][4],
+        const float p_val[8][4],
+        const float smem_v[][D_PAD],
+        int lane_id) {
+
+        const int tid_in_group = lane_id & 3;
+        const int group_base = lane_id & ~3;
+
+        for (int ks = 0; ks < 8; ++ks) {
+            #pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+                float p_r0_0 = __shfl(p_val[ks][0], group_base + sub, 32);
+                float p_r0_1 = __shfl(p_val[ks][1], group_base + sub, 32);
+                float p_r1_0 = __shfl(p_val[ks][2], group_base + sub, 32);
+                float p_r1_1 = __shfl(p_val[ks][3], group_base + sub, 32);
+
+                const int vr0 = ks * 8 + sub * 2;
+                const int vr1 = vr0 + 1;
+
+                #pragma unroll
+                for (int dt = 0; dt < D_TILES; ++dt) {
+                    const int vc0 = dt * 8 + tid_in_group * 2;
+                    const int vc1 = vc0 + 1;
+
+                    float v00 = smem_v[vr0][swizzle_f32_col(vr0, vc0)];
+                    float v01 = smem_v[vr0][swizzle_f32_col(vr0, vc1)];
+                    float v10 = smem_v[vr1][swizzle_f32_col(vr1, vc0)];
+                    float v11 = smem_v[vr1][swizzle_f32_col(vr1, vc1)];
+
+                    acc_o[dt][0] += tf32_pair_dot(p_r0_0, v00) + tf32_pair_dot(p_r0_1, v10);
+                    acc_o[dt][1] += tf32_pair_dot(p_r0_0, v01) + tf32_pair_dot(p_r0_1, v11);
+                    acc_o[dt][2] += tf32_pair_dot(p_r1_0, v00) + tf32_pair_dot(p_r1_1, v10);
+                    acc_o[dt][3] += tf32_pair_dot(p_r1_0, v01) + tf32_pair_dot(p_r1_1, v11);
+                }
+            }
+        }
+    }
+};
+} // namespace ppg
