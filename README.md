@@ -17,3 +17,6 @@
 ## HW4
 * GEMM Library & FlashAttention
 * Advanced GPU Programming practice
+
+## 期末報告
+[簡報](https://docs.google.com/presentation/d/1WkdkIeaVXAgE2q9m0Qi0SDpW1X3qeNgV2H7SrZFg2z8/edit?slide=id.h30058b972ded2aee_0_2#slide=id.h30058b972ded2aee_0_2)
